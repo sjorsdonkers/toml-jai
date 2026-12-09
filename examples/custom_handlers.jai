@@ -405,29 +405,29 @@ polymorphic_types_like_hashtable_support :: () {
 // Helper procedure for deserializing a specific type of Hash_Table (Table_Type).
 // This procedure needs to be called in the custom handler for every type of hash table..
 // Takes toml, output, name, parent_name for calling scope. Returns done, ok.
-return_value_to_hashtable :: ($Table_Type: Type) #expand {
-    if `output.type != type_info(Table_Type) return; // Not the type we are looking for
-    struct_info :*Type_Info_Struct= xx `output.type;
-    assert(`output.type.type == .STRUCT);
+return_value_to_hashtable :: ($Table_Type: Type, caller_scope := #scope_caller) #expand {
+    if caller_scope.output.type != type_info(Table_Type) return; // Not the type we are looking for
+    struct_info :*Type_Info_Struct= xx caller_scope.output.type;
+    assert(caller_scope.output.type.type == .STRUCT);
     assert(struct_info.polymorph_source_struct == type_info(Table(u8, u8)).polymorph_source_struct);
-    expect(`toml.kind, .TABLE, `parent_name, `name);
+    expect(caller_scope.toml.kind, .TABLE, caller_scope.parent_name, caller_scope.name);
 
-    hash_table := `output.value_pointer.(*Table_Type);
-    table_ensure_space(hash_table, `toml.table.count);
-    for keyvalue: `toml.table {
+    hash_table := caller_scope.output.value_pointer.(*Table_Type);
+    table_ensure_space(hash_table, caller_scope.toml.table.count);
+    for keyvalue: caller_scope.toml.table {
         key: Table_Type.Key_Type;
         #if type_info(Table_Type.Key_Type).type == .STRING { key = keyvalue.key; }
         else {
-            builder: String_Builder;                             // Pre-append to: `key = keyvalue.key`
+            builder: String_Builder;                             // Pre-append to the serialized table key
             print_to_builder(*builder, "key = %", keyvalue.key); // @speed could make a fast path for other literals. TODO May need to escape
-            ok1, outer := Toml.string_to_type(builder_to_string(*builder), struct {key: Table_Type.Key_Type;}); if !ok1 `return false;
+            ok1, outer := Toml.string_to_type(builder_to_string(*builder), struct {key: Table_Type.Key_Type;}); if !ok1 return,invoker false;
             key = outer.key;
         }
         value: Table_Type.Value_Type;
-        ok := Toml.value_to_type_impl(keyvalue.value, Any.{type_info(Table_Type.Value_Type), *value}, `name, keyvalue.key); if !ok `return false;
+        ok := Toml.value_to_type_impl(keyvalue.value, Any.{type_info(Table_Type.Value_Type), *value}, caller_scope.name, keyvalue.key); if !ok return,invoker false;
         table_add(hash_table, key, value); // How to call table_add in the generic case when we only have an Any?
     }
-    `return true;
+    return,invoker true;
 }
 
 using Toml :: #import, file "../module.jai";

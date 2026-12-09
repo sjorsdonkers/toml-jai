@@ -253,7 +253,7 @@ is_control_char :: (lexer: Lexer) -> is_control:bool, is_new_line:bool {
 
 return_with_error :: (format: string, arguments: .. Any) #expand {
     log_error(format, ..arguments);
-    `return;
+    return,invoker;
 }
 
 return_with_error_line :: (source: string, loc: Location, format: string, arguments: .. Any) #expand {
@@ -269,5 +269,5 @@ return_with_error_line :: (source: string, loc: Location, format: string, argume
     append(*builder, "^");
     log_error(builder_to_string(*builder));
 
-    `return;
+    return,invoker;
 }

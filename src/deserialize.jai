@@ -122,7 +122,7 @@ value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string
         return context.toml.custom_value_to_type(toml, Any.{variant_info.variant_of, slot}, name, parent_name);
     case .PROCEDURE; #through; case .OVERLOAD_SET; #through; case .POLYMORPHIC_VARIABLE; #through;
     case .TYPE;      #through; case .CODE;         #through; case .UNTYPED_LITERAL;      #through;
-    case .UNTYPED_ENUM; return_with_error("Deserialization to type % is not supported", info.type);
+    case .UNTYPED_ENUM; #through; case .SCOPE; return_with_error("Deserialization to type % is not supported", info.type);
     }
     return true;
 }
@@ -194,7 +194,7 @@ value_to_union :: (toml_table: []KeyValue, slot: *void, struct_info: *Type_Info_
 }
 
 expect :: inline (given: Value.Kind, expected: Value.Kind, struct_name: string, member_name: string) #expand {
-    if given != expected { log_error("Wrong type for %.%, expected %, got % ", struct_name, member_name, expected, given); `return; }
+    if given != expected { log_error("Wrong type for %.%, expected %, got % ", struct_name, member_name, expected, given); return,invoker; }
 }
 
 #scope_module
@@ -271,12 +271,12 @@ range_check_and_store :: (value: s64, info: *Type_Info_Integer, pointer: *void) 
     return true, low, high;
 }
 
-auto_release_temp_maybe :: (loc := #caller_location) #expand {
+auto_release_temp_maybe :: (loc := #caller_location, caller_scope := #scope_caller) #expand {
     is_temp := context.allocator.proc == temporary_allocator_proc;
     __mark := get_temporary_storage_mark();
-    `defer if !is_temp set_temporary_storage_mark(__mark, loc);
+    defer,scope(caller_scope) if !is_temp set_temporary_storage_mark(__mark, loc);
 
     // Toml specific
-    `defer context.toml.type_info_cache = .{};
-    `defer context.toml.index_maps = [..]Table(string, s64).{};
+    defer,scope(caller_scope) context.toml.type_info_cache = .{};
+    defer,scope(caller_scope) context.toml.index_maps = [..]Table(string, s64).{};
 }

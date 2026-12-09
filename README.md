@@ -1,6 +1,6 @@
 # TOML-jai
 
-![](https://img.shields.io/badge/Jai-beta%200.2.029-blue.svg)
+![](https://img.shields.io/badge/Jai-beta%200.3.002-blue.svg)
 
 A module for TOML support. It provides functionality to read/write TOML files and convert them directly to/from Jai data structures.
 

@@ -182,6 +182,6 @@ print_datetime_to_builder :: (builder: *String_Builder, chrono: Chrono) {
 // string_to_int is not checked as is is expected to be called with s small number of characters relative to the Target
 slice_to_int :: (input: string, start: s64, size: s64, $Target: Type) -> Target #expand {
     output, success, remainder := string_to_int(slice(input, start, size), 10, Target);
-    if !success || remainder.count != 0 { `return; }
+    if !success || remainder.count != 0 { return,invoker; }
     return output;
 }
