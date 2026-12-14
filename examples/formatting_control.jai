@@ -8,6 +8,7 @@ main :: () {
     // Format structs are intrusive which is counter to the usual aim of this module, however we have not found a feasible alternative.
     floats();
     ints();
+    formatting_in_a_handler();
 }
 
 floats :: () {
@@ -82,3 +83,19 @@ ints ::() {
 
 using Toml :: #import, file "../module.jai";
 #import "Basic";
+
+// A custom handler can format fields without changing the application's data type.
+formatting_in_a_handler :: () {
+    Numbers :: struct { n: int; f: float64; }
+    Formatted :: struct { n: FormatInt; f: FormatFloat; }
+
+    custom_to_value :: (numbers: Numbers) -> ok:=false, value:Toml.Value=.{} {
+        local := Formatted.{n=.{value=numbers.n, base=2}, f=.{value=numbers.f, mode=.SCIENTIFIC}};
+        ok, value := Toml.default_type_to_value(local);
+        return ok, value;
+    }
+
+    // Formatted only exists inside the handler. Include it so the format handlers are available.
+    ok, text := Toml.type_to_string(Numbers.{n=42, f=0.000998}, Type.[Formatted]);
+    assert(ok && text == "n=101010\nf=9.98e-04\n", "%", text);
+}

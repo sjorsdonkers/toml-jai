@@ -9,19 +9,21 @@ Toml_Context :: struct {
     default_format_int:   FormatInt;
     default_format_float: FormatFloat;
 
-    // Procedures to introduce custom (de)serialization logic for specific types.
-    // The procedures set here by default handle: Value and DateTimes.
-    custom_type_to_value := default_type_to_value;
-    custom_value_to_type := default_value_to_type;
-    type_info_cache: Table(*Type_Info_Struct, *Type_Info_Struct); // INTERNAL, tho you can prefill it, which may change
+    index_threshold := 16; // Minimum number of keys before using a hashmap for table lookups.
 
-    // Index maps for fast table lookups when table has more keys than the threshold
-    index_threshold := 16;                // Minimum number of keys in a table to start using a hashmap for lookups
-    index_maps: [..] Table(string, s64) ; // INTERNAL Array of hashmaps, each maps key string to index in table.table array
+    // Called for structs and unions in both directions. Preserve union member indices.
+    modify_type_info := modify_type_info_cached;
+
+    // Each public conversion starts with its own handlers and caches.
+    type_to_value := default_type_to_value;
+    value_to_type := default_value_to_type;
+    type_info_cache: Table(*Type_Info_Struct, *Type_Info_Struct);
+    index_maps: [..] Table(string, s64);
 };
 
 #load "src/data.jai";
 #load "src/datetime.jai";
+#load "src/handlers.jai";
 #load "src/serialize.jai";
 #load "src/deserialize.jai";
 #load "src/parser.jai";

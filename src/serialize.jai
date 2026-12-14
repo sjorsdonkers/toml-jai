@@ -1,55 +1,45 @@
-type_to_string :: (input: Any) -> ok:=false, toml:string="" {
+type_to_string :: (input: $Input, $Extra_Types: []Type = Type.[], $caller: Scope = #scope_caller) -> ok:=false, toml:string="" {
     builder: String_Builder;
-    ok := type_to_builder(*builder, input); if !ok return;
+    ok := type_to_builder(*builder, input, Extra_Types, caller); if !ok return;
     return true, builder_to_string(*builder);
 }
 
-type_to_builder :: (builder: *String_Builder, input: Any) -> ok:=false {
+type_to_builder :: (builder: *String_Builder, input: $Input, $Extra_Types: []Type = Type.[], $caller: Scope = #scope_caller) -> ok:=false {
+    cfg := context.toml;
+    cfg.type_to_value = #run,stallable generate_type_to_value(Input, Extra_Types, caller);
+    return write_to_builder(builder, input,, toml=cfg);
+}
+
+type_to_value :: (input: $Input, $Extra_Types: []Type = Type.[], $caller: Scope = #scope_caller) -> ok:=false, value:Value=.{} {
+    cfg := context.toml;
+    cfg.type_to_value = #run,stallable generate_type_to_value(Input, Extra_Types, caller);
+    ok, value := write_to_value(input,, toml=cfg);
+    return ok, value;
+}
+
+#scope_file
+write_to_builder :: (builder: *String_Builder, input: Any) -> ok:=false {
     auto_release_temp_maybe();
 
-    ok, value := context.toml.custom_type_to_value(input,, temp); if !ok return;
-    if !(builder.flags & .INITIALIZED) init_string_builder(builder); // Initialize the builder to make sure it does not use `temp`.
+    if !input.value_pointer return_with_error("Cannot write an empty Any as a TOML document");
+    ok, value := context.toml.type_to_value(input,, temp); if !ok return;
+    if value.kind != .TABLE return_with_error("Expected a table at the root of a TOML document, got %", value.kind);
+    if !(builder.flags & .INITIALIZED) init_string_builder(builder);
     table_to_builder(builder, value,, temp);
     return true;
 }
 
-type_to_value :: (input: Any) -> ok:=false, value:Value=.{} {
+write_to_value :: (input: Any) -> ok:=false, value:Value=.{} {
     auto_release_temp_maybe();
 
-    ok, value := context.toml.custom_type_to_value(input,, temp); if !ok return;
-    return ok, copy(value); // Would be nice if we could just copy the reused strings and Value arrays and tables.
+    ok, value := context.toml.type_to_value(input,, temp); if !ok return;
+    return true, copy(value);
 }
 
+#scope_export
+// Custom handlers can delegate here. The result may borrow storage from the input.
 default_type_to_value :: (input: Any) -> ok:=false, toml:Value=.{} {
-    slot := input.value_pointer;
-    info := input.type;
-
-    if input.type.type == .STRUCT {
-        struct_info :*Type_Info_Struct= xx input.type;
-
-        slot := input.value_pointer;
-        if struct_info == {
-        case type_info(Value);          return true, cast(*Value, slot).*; // No deep copy!
-        case type_info(Chrono);         return true, .{kind=.DATETIME, datetime=cast(*Chrono, slot).*};
-        case type_info(Time);           return true, .{kind=.DATETIME, datetime=.{kind=.LOCAL_TIME,      time=           cast(*Time, slot).*}};
-        case type_info(Date);           return true, .{kind=.DATETIME, datetime=.{kind=.LOCAL_DATE,      date=           cast(*Date, slot).*}};
-        case type_info(DateTime);       return true, .{kind=.DATETIME, datetime=.{kind=.LOCAL_DATETIME,  datetime=       cast(*DateTime, slot).*}};
-        case type_info(DateTimeOffset); return true, .{kind=.DATETIME, datetime=.{kind=.OFFSET_DATETIME, datetime_offset=cast(*DateTimeOffset, slot).*}};
-        case type_info(FormatInt);      return true, .{kind=.FORMAT_INT,   format_int  =cast(*FormatInt,   slot)};
-        case type_info(FormatFloat);    return true, .{kind=.FORMAT_FLOAT, format_float=cast(*FormatFloat, slot)};
-        }
-
-        info = xx modify_type_info_cached(xx info);
-        done, ok, union_value := union_to_value(slot, xx info); if done return ok, union_value;
-    }
-    ok, value := type_to_value_shared_memory(Any.{info, slot});
-    return ok, value;
-}
-
-// NOTE: Does not deep copy!
-// Not meant to be called directly by the user, but instead to be used inside custom serializers.
-type_to_value_shared_memory :: (input: Any) -> ok:=false, toml:Value=.{} {
-    slot := input.value_pointer;
+    slot := input.value_pointer; if !slot return true, context.toml.null_value;
     info := input.type;
 
     if #complete info.type == {
@@ -64,15 +54,19 @@ type_to_value_shared_memory :: (input: Any) -> ok:=false, toml:Value=.{} {
     case .STRING; return true, .{kind=.STRING, string_value=cast(*string, slot).*}; // No deep copy!
     case .POINTER;
         if cast(**void, slot).* == null return true, context.toml.null_value; // User can change default null value as module parameter
-        ok, value := context.toml.custom_type_to_value(Any.{cast(*Type_Info_Pointer, info).pointer_to, cast(**void, slot).*});
+        ok, value := context.toml.type_to_value(Any.{cast(*Type_Info_Pointer, info).pointer_to, cast(**void, slot).*});
         return ok, value;
     case .VOID;  return true, .{};
     case .STRUCT;
-        struct_info :*Type_Info_Struct= xx info;
+        struct_info := context.toml.modify_type_info(info.(*Type_Info_Struct));
+        if struct_info.textual_flags & .UNION {
+            ok, value := union_to_value(slot, struct_info);
+            return ok, value;
+        }
         table: [..]KeyValue;
         for member: struct_info.members {
             if member.flags & (.CONSTANT | .IMPORTED | .OVERLAY) continue; // We don't print overlay members, just the primary variables they overlay
-            ok, member_value:= context.toml.custom_type_to_value(Any.{member.type, slot + member.offset_in_bytes});  if !ok return;
+            ok, member_value:= context.toml.type_to_value(Any.{member.type, slot + member.offset_in_bytes});  if !ok return;
             array_add(*table, KeyValue.{key=member.name, value=member_value});
         }
         return true, .{kind=.TABLE, table=table};
@@ -85,14 +79,13 @@ type_to_value_shared_memory :: (input: Any) -> ok:=false, toml:Value=.{} {
         array_reserve(*array, array_count);
         for idx: 0..array_count-1 {
             element_slot:= array_slot + array_info.element_type.runtime_size * idx;
-            ok, record_value:= context.toml.custom_type_to_value(Any.{array_info.element_type, element_slot}); if !ok return;
+            ok, record_value:= context.toml.type_to_value(Any.{array_info.element_type, element_slot}); if !ok return;
             array_add(*array, record_value);
         }
         return true, .{kind=.ARRAY, array=array};
     case .ANY;
         any_value :*Any_Struct= xx slot;
-        if any_value.value_pointer == null return true, context.toml.null_value; // Similar to null pointer
-        ok, value:= context.toml.custom_type_to_value(Any.{any_value.type, any_value.value_pointer});
+        ok, value:= context.toml.type_to_value(Any.{any_value.type, any_value.value_pointer});
         return ok, value;
     case .ENUM;
         enum_info :*Type_Info_Enum= xx info;
@@ -102,7 +95,12 @@ type_to_value_shared_memory :: (input: Any) -> ok:=false, toml:Value=.{} {
         }
         return_with_error("Enum value % not found in enum %", enum_value, enum_info.name);
     case .VARIANT;
-        ok, value:= context.toml.custom_type_to_value(Any.{cast(*Type_Info_Variant, info).variant_of, slot});
+        variant_info := info.(*Type_Info_Variant);
+        if variant_info.variant_flags & .DISTINCT {
+            ok, value := default_type_to_value(Any.{variant_base(info), slot});
+            return ok, value;
+        }
+        ok, value := context.toml.type_to_value(Any.{variant_info.variant_of, slot});
         return ok, value;
     case .PROCEDURE; #through;  case .OVERLOAD_SET; #through;  case .POLYMORPHIC_VARIABLE; #through;
     case .TYPE;      #through;  case .CODE;         #through;  case .UNTYPED_LITERAL;      #through;
@@ -111,45 +109,30 @@ type_to_value_shared_memory :: (input: Any) -> ok:=false, toml:Value=.{} {
     return_with_error("Parsing of type % is not supported", info.type);
 }
 
-union_to_value :: (slot: *void, struct_info: *Type_Info_Struct) -> done:=true, ok:=false, value:Value=.{} {
-    if !(struct_info.textual_flags & .UNION) return false;
-    if !(struct_info.textual_flags & .UNION_IS_TAGGED) return_with_error("Untagged unions (%) are not supported, as we cannot determine the active member", ifx struct_info.name then struct_info.name else "anonymous");
+#scope_file
+union_to_value :: (slot: *void, info: *Type_Info_Struct) -> ok:=false, value:Value=.{} {
+    if !(info.textual_flags & .UNION_IS_TAGGED) return_with_error("Untagged union % requires a handler", info.name);
 
-    // TBD unclear why type restriction does not compile: tag_value: $T/.[*Type_Info, s64]
-    member_index_from_uniontag :: (struct_info:*Type_Info_Struct, tag_value: $T) -> ok:=false, active_member_idx:s64=0 {
-        tag_value_u64 :u64= cast(*u64, *tag_value).*;
-        for struct_info.tagged_union_bindings if it.constant_value == tag_value_u64 {
-            return true, it.member_index;
-        }
-        return_with_error("Tagged Union tag value % not found in union %", tag_value, ifx struct_info.name then struct_info.name else "anonymous");
-    };
+    // Jai stores the low bytes of the tag in a u64 without sign extension.
+    tag := info.members[0];
+    tag_value: u64;
+    assert(tag.type.runtime_size <= size_of(u64));
+    memcpy(*tag_value, slot + tag.offset_in_bytes, tag.type.runtime_size);
 
-    tag_member   := *struct_info.members[0];
-    active_member_idx :s64;
+    for binding: info.tagged_union_bindings {
+        if binding.constant_value != tag_value continue;
+        member := info.members[binding.member_index];
+        if !member.name return_with_error("Active member of union % must have a name", info.name);
 
-    if tag_member.type.type == {
-    case .ENUM;
-        tag_value :s64= Reflection.get_enum_value(slot + tag_member.offset_in_bytes, xx tag_member.type);
-        ok:, active_member_idx = member_index_from_uniontag(struct_info, tag_value); if !ok return;
-    case .INTEGER;
-        ok, tag_value := get_integer_value(slot, xx tag_member.type); if !ok return;
-        ok, active_member_idx = member_index_from_uniontag(struct_info, tag_value); if !ok return;
-    case .TYPE;
-        tag_value :*Type_Info= cast(**Type_Info, slot + tag_member.offset_in_bytes).*;
-        ok:, active_member_idx = member_index_from_uniontag(struct_info, tag_value); if !ok return;
-    case; return_with_error("Tagged Union tag type % not supported", tag_member.type.type);
+        ok, value := context.toml.type_to_value(Any.{member.type, slot + member.offset_in_bytes}); if !ok return;
+        table: [..]KeyValue;
+        array_add(*table, KeyValue.{key=member.name, value=value});
+        return true, .{kind=.TABLE, table=table};
     }
-
-    active_member := *struct_info.members[active_member_idx];
-    name := active_member.name;
-    if !name then return_with_error("Active member of union % may not be anonymous, name the member or use a modified Type_Info", ifx struct_info.name then struct_info.name else "anonymous");
-    ok, value := context.toml.custom_type_to_value(Any.{active_member.type, slot + active_member.offset_in_bytes}); if !ok return;
-
-    table: [..]KeyValue;
-    array_add(*table, .{key=name, value=value});
-    return true, true, .{kind=.TABLE, table=table};
+    return_with_error("No member bound to tag % in union %", tag_value, info.name);
 }
 
+#scope_export
 ////////////////////////////////////////////////////////////////////////////////////////
 // NOTE: Print procedures after this use context.print_style for int/float formatting //
 ////////////////////////////////////////////////////////////////////////////////////////
