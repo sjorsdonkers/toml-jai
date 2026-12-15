@@ -248,12 +248,14 @@ unescape :: (basic_token: Token, source: string) -> ok:=false, unescaped:string=
     return true, buffer;
 }
 
+#scope_file
 Scope :: struct {
     source: string;
     tokens: []Token;
     pos: s64 = 0;
     remaining_key: string = "";
 }
+#scope_module
 has_next :: (scope: Scope, count:=1) -> bool {
     return scope.pos + count -1 < scope.tokens.count;
 }

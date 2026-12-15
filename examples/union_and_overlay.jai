@@ -1,11 +1,9 @@
 main :: () {
-    // All run-time types are supported, excepts for serializing untagged unions. Unions are supported by tagging them.
-    // Tagged union use the member_name as key (not the enum value's name), if the member is anonymous its index number is used.
+    // Tagged unions use the active member's name as the key.
     enum_unions();
-    // For enumm and integer union that are explicitly bound, there is an artificial limitation limiting the values to the s64 range.
-    // (This restriction is not artificial for those that are not bound, as we need the integer will be used to index in the struct members).
     integer_union();
     type_union();
+    switching_members();
     // #overlay members are not serialized only the primary members which they overlay
     overlays();
 }
@@ -34,7 +32,7 @@ enum_unions :: () {
     assert(void_orange.mytag == .ORANGE, "%", void_orange.mytag);
     assert(void_orange.orange == "default", "%", void_orange.orange);
 
-    // Serializing Tagged Unions to null pointers/anys is supported with the NULL_STRING module parameter.
+    // Pointer members use the configured null value.
     null_banana := Guy.{mytag=.BANANA, banana=null};
     ok=, sum_null := Toml.type_to_string(null_banana); assert(ok);
     assert("scared.banana=\"~null~\"\n" == sum_null, "%", sum_null);
@@ -56,6 +54,8 @@ enum_unions :: () {
     assert("second.scared.orange=\"color\"\n" == group_toml);
     ok, group = Toml.string_to_type("third.scared.banana = -17", Group); assert(ok);
     assert(group.tag == .THIRD && group.third.mytag == .BANANA && group.third.banana.* == -17);
+    ok, group_toml = Toml.type_to_string(group);
+    assert(ok && group_toml == "third.scared.banana=-17\n", "%", group_toml);
 
     // Note that just like normal structs if the member is anonymous it still requires the empty key "" in the TOML data.
     StructMember :: struct  {
@@ -82,41 +82,42 @@ DONE, StructMember); assert(ok);
     assert(smem.named.mytag == .BANANA && smem.named.banana.* == 987);
     assert(smem.tag == .B && smem.b.mytag == .APPLE && smem.b.apple.a == 3 && smem.b.apple.b == "peanut");
 
-    // Tagged union use the member_name as key (not the enum value's name), if the member is anonymous it cannot be used (unless a modified Type_Info is used)
-    // (de)serializing anonymous members is explicitly forbidden, as serializing would seem to work for a "" key, but it may surprisingly deserialize to another anonymous member
-    // member_index base is not done by default due to the added complexity and processing for all normal cases
-    // index based serialization can be realized by modifying the Type_Info
-    // Has_Anonymous_Member :: union kind: Tags {
-    //     struct { q: u8; };
-    //     struct { t: string = ---; };
-    // }
-    // has_anon := Has_Anonymous_Member.{kind=.FIRST, q=42};
-    // ok=, has_anon_toml := Toml.type_to_string(has_anon); assert(ok);
-    // ok, has_anon = Toml.string_to_type("1.t = \"hello\"", Has_Anonymous_Member); assert(ok);
+    // An anonymous member has no key. Define a custom handler to choose one.
+    Anonymous :: union tag: enum { ITEM; } {
+        struct { t: string; };
+    }
+    assert(!Toml.type_to_string(Anonymous.{}));
+    assert(!Toml.string_to_type("\"\"={t='test'}", Anonymous));
 }
+
 integer_union :: () {
     S8_Union :: union kind:s8= 4 {
         4,, a: u8;
         b: string          = ---;
-        struct { t: string = ---; };
         -12,, c: s16       = ---;
     }
     s8_union := S8_Union.{kind=cast(s8, 4), a=42}; // TODO remove cast when compiler is fixed
     ok, s8_union_toml := Toml.type_to_string(s8_union); assert(ok);
     assert("a=42\n" == s8_union_toml, "%", s8_union_toml);
 
-    // // If no integer is explicitly bound to member then we do not match it
+    // Only members with a tag binding can be selected.
     ok, s8_union = Toml.string_to_type("b=\"balloon\"", S8_Union); assert(!ok);
-
-    // (de)serializing anonymous members is explicitly forbidden, as serializing would seem to work for a "" key, but it may surprisingly deserialize to another anonymous member
-    // member_index base is not done by default due to the added complexity and processing for all normal cases
-    // index based serialization can be realized by modifying the Type_Info
-    // ok=, anonymous_2 := Toml.string_to_type("2.t=\"test\"", S8_Union); assert(ok);
-    // ok=, anonymous_2_toml := Toml.type_to_string(anonymous_2); assert(ok);
 
     // Negative integers are supported as well, in this case c=-12
     ok=, c := Toml.string_to_type("c=-33", S8_Union); assert(ok);
     assert(c.kind == -12 && c.c == -33, "%", c);
+    ok, s8_union_toml = Toml.type_to_string(c);
+    assert(ok && s8_union_toml == "c=-33\n", "%", s8_union_toml);
+
+    // The tag itself never becomes a TOML integer. Its full unsigned range is available.
+    Wide :: union tag: u64 = 1 {
+        1,, a: u8;
+        0xffff_ffff_ffff_ffff,, b: u8;
+    }
+    read, wide := Toml.string_to_type("b=8", Wide);
+    assert(read && wide.tag == 0xffff_ffff_ffff_ffff && wide.b == 8);
+    written, text := Toml.type_to_string(wide);
+    assert(written && text == "b=8\n", "%", text);
 }
 
 type_union :: () {
@@ -131,6 +132,28 @@ type_union :: () {
 
     ok, type_union = Toml.string_to_type("a=40", Type_Union); assert(ok);
     assert(type_union.kind == u16 && type_union.a == 40, "%", type_union);
+}
+
+switching_members :: () {
+    Payload :: struct { count: int = 17; @serialize:default }
+    Choice :: union tag: enum { NUMBER; POINTER; DATA; } = .NUMBER {
+        .NUMBER,,  number: int = 42;
+        .POINTER,, pointer: *int = ---;
+        .DATA,,    data: Payload = ---;
+    }
+
+    // Changing the active member initializes its storage before reading the value.
+    ok, p := Toml.string_to_type("pointer='~null~'", Choice);
+    assert(ok && p.tag == .POINTER && p.pointer == null);
+    read, c := Toml.string_to_type("data={}", Choice);
+    assert(read && c.tag == .DATA && c.data.count == 17);
+    assert(!Toml.string_to_type("number=1\ndata={}", Choice));
+
+    // An untagged union needs an application handler to select a member.
+    Raw :: union { a: u8; b: u8; }
+    raw: Raw;
+    assert(!Toml.type_to_string(raw));
+    assert(!Toml.string_to_type("a=1\nb=2", Raw));
 }
 
 overlays :: () {

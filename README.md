@@ -47,28 +47,22 @@ Dynamically sized data like arrays and strings are returned on the provided cont
 - In most cases this means that only the returned data will be left allocated on the context allocator.
 
 ## Custom handlers
-By default this Toml modules makes several choices like, enums as string, members serialized by their name, no members omitted, etc.
-These choices may be fine for the large majority of use-cases but not all. Custom handlers enable the user to modify the serialization/deserialization of types.
-Custom handlers follow the same design as `Print_Style.struct_printer`, except instead of writing to the builder it returns the Toml.Value to be written.
 
-Note that these custom handler drive "what" is serialized, they do not help with formatting of the toml. Formatting can be controlled via `toml.default_format_int` / `toml.default_format_float` in the context, see the [formatting example](examples/formatting_control.jai).
+`using Toml` brings in the handlers for `Toml.Value`, dates and times, and numeric formatting. With a qualified import, choose individual groups as shown in [handler scopes](examples/handler_scopes.jai). [Tagged unions](examples/union_and_overlay.jai) work without importing any handlers. When writing a parsed value hidden in `Any`, include `Type.[Toml.Value]` as shown in [nested handlers](examples/nested_handlers.jai).
 
-Serialization can be modified by changing the custom handler procedure in the context.
+Define `custom_to_value` or `custom_from_value` in the caller's scope to change how a type is written or read. This handler writes a `Mode` enum as an integer.
+
 ```jai
-enum_to_value :: (input: Any) -> ok:=false, toml:Value=.{} {
-    if input.type.type != .ENUM {
-        ok, value := Toml.default_type_to_value(input); // Types we do not handle here continue in normal flow
-        return ok, value;
-    }
-    enum_value := Reflection.get_enum_value(input.value_pointer, xx input.type);
-    return true, Toml.Value.{kind=.INT, int_value=enum_value};
+custom_to_value :: (mode: Mode) -> ok:=false, toml:Toml.Value=.{} {
+    return true, .{kind=.INT, int_value=cast(s64, mode)};
 }
-
-ok, toml := Toml.type_to_string(
-    my_struct
-    ,, toml = .{custom_type_to_value=enum_to_value}
-);
 ```
+
+After generic specialization, the writer must take exactly `T` and the reader must take `*T` as its second argument. A `[]u8` handler covers only array views. `#type,isa` inherits handlers from its base. `#type,distinct` uses reflection unless it has its own handler.
+
+If an implicit conversion hides a generic handler or chained `#type,isa` variants cause ambiguity, define an exact overload. See `variant_handlers` in [handler scopes](examples/handler_scopes.jai).
+
+See [custom handlers](examples/custom_handlers.jai) for hash tables and how to set `context.toml.modify_type_info` to preserve `using` members or rename fields. See [handler scopes](examples/handler_scopes.jai) for per-call customization, [nested handlers](examples/nested_handlers.jai) for member notes and `Any`, and [formatting control](examples/formatting_control.jai) for numeric formatting.
 
 ## Testing
 > The `jai` and optionally `toml-test` executables should be in the PATH.
@@ -84,17 +78,20 @@ The module is tested by compiling and running the examples. The command above do
 The module supports both Typed as well as Generic data using Toml.Value. To avoid having to maintain 2 implementations the Typed version is implemented by going through the Generic version. As a result there are some extra data copies/allocations as well as limitations like no support for integers > S64_MAX and slightly reduced accuracy for float due to intermediate conversion through float64.
 
 ### Type reflection
-We only have a run-time reflection based implementation, e.g. Any based like: `value_to_type :: (toml: Value, output: Any)`. A compile-time reflection based implementation, see the [comptime branch](https://github.com/sjorsdonkers/toml-jai/tree/comptime), that has the types determined at compile-time like `value_to_type :: (toml: Value, data: *$T)` would have slightly cleaner code, better run-time performance, and can handle generic custom types (like `Hash_Table`) more conveniently, but it does not support dynamic types like Any, and custom handlers become more complex, with module parameters, code insertion and`#poke_name`. Having multiple implementations is considered undesirable. Switching to compile-time reflection should be reevaluated when the `#poke_name` replacement has landed in Jai.
+
+The module uses runtime reflection to traverse data. When a handler name is visible, [handlers.jai](src/handlers.jai) checks at compile time which reachable types match the caller's overloads. Only matching types add runtime checks. When none match, the existing reflection procedure handles the conversion directly.
 
 ### Customization points
-Custom handlers have several design goals:
- - Keep the core Toml module implementation clean from complexity.
- - Enable custom serialization of types we do not own (external Modules) as we may not be able to add notes or remove members.
- - The same type should be serializable in different ways defined at the procedure call site, not struct definition.
- - Enable data tweaks during serialization as opposed to full data copies of nested structure trees (separate structs for serialization and usage within the application).
- - The user should be able to opt-out of the default behavior of handling special types like Toml.Value, Chrono. A user can opt-out by setting a procedure that does not call the default_custom_handler.
 
-In addition to handlers we currently also support making struct members optional through a `@serialize:default` note. This means there are 2 ways to do the same thing, the note also requires the original Type(_Info) to be modified. It is likely this note will be removed when these kinds of operations are better supported through custom handlers.
+#### Custom handler design goals
+
+- Keep the core TOML conversion code simple.
+- Support types defined in other modules without requiring changes to their fields or notes.
+- Let callers choose different representations for the same type by defining handlers in different scopes.
+- Allow changes to individual fields during conversion without copying an entire hierarchy into separate serialization structs.
+- Let callers choose which built-in handler groups to bring into scope.
+
+#### Null values
 
 The context member `toml.null_value` is introduced as a customization point as it would otherwise be relatively complicated to catch all cases where pointers can occur. toml.null_value can be any kind of Toml.Value, by default it is a string of value `"~null~"`. Deserialization of the value `"~null~"` for a `*string` member can be surprising as it would result into a null pointer instead of a string with value `"~null~"`. The `~`s are added to make it a string that is less likely to occur naturally.
 Alternative sentinel values like the empty table `{}` which is the equivalent of a struct without members are not chosen as due to `@serialize:default` it is also equivalent to a struct with all optional members.

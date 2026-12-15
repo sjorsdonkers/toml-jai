@@ -1,42 +1,27 @@
-string_to_type :: (contents: string, $Target: Type) -> ok:=false, value:Target=.{} {
+string_to_type :: (contents: string, $Target: Type, $caller: Scope = #scope_caller) -> ok:=false, value:Target {
     auto_release_temp_maybe();
 
-    ok, value := string_to_value_shared_memory(contents,, temp); if !ok return;
-    ok=, target := value_to_type(value, Target);
+    ok, value := string_to_value_shared_memory(contents,, temp);
+    if !ok { empty: Target; return false, empty; }
+    ok=, target := value_to_type(value, Target, caller);
     return ok, target;
 }
 
-value_to_type :: (toml: Value, $Target: Type) -> ok:=false, value:Target {
+value_to_type :: (toml: Value, $Target: Type, $caller: Scope = #scope_caller) -> ok:=false, value:Target {
     auto_release_temp_maybe();
 
+    cfg := context.toml;
+    cfg.value_to_type = #run,stallable generate_value_to_type(Target, caller);
     info :: type_info(Target);
-    target: Target;
     root_name := ifx info.type == .STRUCT then info.(*Type_Info_Struct).name else "root";
-    ok := context.toml.custom_value_to_type(toml, target, root_name, "");
+    target: Target;
+    ok := cfg.value_to_type(toml, Any.{info, *target}, root_name, "",, toml=cfg);
     return ok, target;
 }
 
+// Custom handlers can delegate here with a default-initialized destination.
 default_value_to_type :: (toml: Value, output: Any, name:string, parent_name:string) -> ok:=false {
-    slot := output.value_pointer;
-    info := output.type;
-
-    if output.type.type == .STRUCT {
-        struct_info :*Type_Info_Struct= xx output.type;
-        if struct_info == type_info(Value) { cast(*Value, slot).* = copy(toml); return true; }
-        if value_to_chrono(toml, slot, struct_info) return true;
-
-        info = xx modify_type_info_cached(struct_info,, temp);
-
-        expect(toml.kind, .TABLE, parent_name, name);
-        done, ok := value_to_union(toml.table, slot, xx info, name); if done return ok;
-    }
-    return value_to_type_impl(toml, Any.{info, slot}, name, parent_name);
-}
-
-// Note meant to be called by the user directly, but instead to be used inside custom handlers
-// output must hold a default initialized instance
-value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string) -> ok:=false {
-    slot := output.value_pointer;
+    slot := output.value_pointer; assert(slot != null);
     info := output.type;
 
     if #complete info.type == {
@@ -61,18 +46,19 @@ value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string
         memory := alloc(pointer_info.pointer_to.runtime_size);
         initialize_memory(memory, pointer_info.pointer_to);
         cast(**void, slot).* = memory;
-        return context.toml.custom_value_to_type(toml, Any.{pointer_info.pointer_to, memory}, name, parent_name);
+        return context.toml.value_to_type(toml, Any.{pointer_info.pointer_to, memory}, name, parent_name);
     case .VOID;
         expect(toml.kind, .TABLE, parent_name, name);
         if toml.table.count != 0 { return_with_error("Expected empty table for %.%, got %", parent_name, name, toml.table.count);  }
     case .STRUCT;
         expect(toml.kind, .TABLE, parent_name, name);
-        struct_info :*Type_Info_Struct= xx info;
+        struct_info := context.toml.modify_type_info(info.(*Type_Info_Struct),, temp);
+        if struct_info.textual_flags & .UNION return value_to_union(toml.table, slot, struct_info, name, parent_name);
         for member: struct_info.members {
             if member.flags & (.CONSTANT |.IMPORTED) continue;
             found, value_ptr := table_find_value_by_key(*toml, member.name);
             if found {
-                ok:= context.toml.custom_value_to_type(value_ptr.*, Any.{member.type, slot + member.offset_in_bytes}, member.name, name);  if !ok return;
+                ok:= context.toml.value_to_type(value_ptr.*, Any.{member.type, slot + member.offset_in_bytes}, member.name, name);  if !ok return;
             } else if !(member.flags & .OVERLAY) && !array_find(member.notes, "serialize:default") {
                 return_with_error("Missing field %.%", struct_info.name, ifx member.name then member.name else "anonymous");
             }
@@ -84,7 +70,7 @@ value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string
         fill_array :: (toml_array: []Value, slot: *void, item_info: *Type_Info, parent_name:string) -> ok:=false {
             for idx: 0..toml_array.count-1 {
                 item_slot := slot + item_info.runtime_size * idx;
-                ok := context.toml.custom_value_to_type(toml_array[idx], Any.{item_info, item_slot}, "[item]", parent_name); if !ok return;
+                ok := context.toml.value_to_type(toml_array[idx], Any.{item_info, item_slot}, "[item]", parent_name); if !ok return;
             }
             return true;
         }
@@ -110,7 +96,7 @@ value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string
         any_value :*Any_Struct= xx slot;
         any_value.type = type_info(Value);
         any_value.value_pointer = alloc(any_value.type.runtime_size);
-        any_value.value_pointer.(*Value).* = copy(toml); // No recursion so we don't rely on the custom_value_to_type
+        any_value.value_pointer.(*Value).* = copy(toml);
     case .ENUM;
         expect(toml.kind, .STRING, parent_name, name);
         enum_info :*Type_Info_Enum= xx info;
@@ -118,8 +104,11 @@ value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string
         if !found { return_with_error("String % is not a variant of enum %", toml.string_value, enum_info.name); }
         Reflection.set_enum_value(slot, enum_info, enum_info.values[index]);
     case .VARIANT;
-        variant_info :*Type_Info_Variant= xx info;
-        return context.toml.custom_value_to_type(toml, Any.{variant_info.variant_of, slot}, name, parent_name);
+        variant_info := info.(*Type_Info_Variant);
+        if variant_info.variant_flags & .DISTINCT {
+            return default_value_to_type(toml, Any.{variant_base(info), slot}, name, parent_name);
+        }
+        return context.toml.value_to_type(toml, Any.{variant_info.variant_of, slot}, name, parent_name);
     case .PROCEDURE; #through; case .OVERLOAD_SET; #through; case .POLYMORPHIC_VARIABLE; #through;
     case .TYPE;      #through; case .CODE;         #through; case .UNTYPED_LITERAL;      #through;
     case .UNTYPED_ENUM; #through; case .SCOPE; return_with_error("Deserialization to type % is not supported", info.type);
@@ -127,72 +116,33 @@ value_to_type_impl :: (toml: Value, output: Any, name:string, parent_name:string
     return true;
 }
 
-value_to_chrono ::  (toml: Value, slot: *void, info: *Type_Info) -> is_chrono:bool {
-    if toml.kind != .DATETIME return false;
+#scope_module
+value_to_union :: (table: []KeyValue, slot: *void, info: *Type_Info_Struct, name:string, parent:string) -> ok:=false {
+    if !(info.textual_flags & .UNION_IS_TAGGED) return_with_error("Untagged union % requires a handler", info.name);
+    if table.count == 0 && array_find(info.notes, "serialize:default") return true;
+    if table.count != 1 return_with_error("Tagged union %.% requires exactly one key-value pair", parent, name);
+    entry := table[0];
+    if !entry.key return_with_error("Tagged union %.% requires a non-empty key", parent, name);
 
-    if info == type_info(Chrono) { cast(*Chrono, slot).* = toml.datetime; return true;}
-    if #complete toml.datetime.kind == {
-    case .LOCAL_TIME;       if info == type_info(Time)           { cast(*Time, slot).*           = toml.datetime.time;            return true; }
-    case .LOCAL_DATE;       if info == type_info(Date)           { cast(*Date, slot).*           = toml.datetime.date;            return true; }
-    case .LOCAL_DATETIME;   if info == type_info(DateTime)       { cast(*DateTime, slot).*       = toml.datetime.datetime;        return true; }
-    case .OFFSET_DATETIME;  if info == type_info(DateTimeOffset) { cast(*DateTimeOffset, slot).* = toml.datetime.datetime_offset; return true; }
+    tag := info.members[0];
+    tag_slot := slot + tag.offset_in_bytes;
+    assert(tag.type.runtime_size <= size_of(u64));
+    for binding: info.tagged_union_bindings {
+        member := info.members[binding.member_index];
+        if member.name != entry.key continue;
+
+        // Initialize shared storage only when switching members. Keep the union's own defaults otherwise.
+        member_slot := slot + member.offset_in_bytes;
+        if memcmp(tag_slot, *binding.constant_value, tag.type.runtime_size) != 0 {
+            memcpy(tag_slot, *binding.constant_value, tag.type.runtime_size);
+            initialize_memory(member_slot, member.type);
+        }
+        return context.toml.value_to_type(entry.value, Any.{member.type, member_slot}, entry.key, name);
     }
-    return false;
+    return_with_error("No member bound to key % in union %.%", entry.key, parent, name);
 }
 
-value_to_union :: (toml_table: []KeyValue, slot: *void, struct_info: *Type_Info_Struct, parent_name: string) -> done:= true, ok:=false {
-    if !(struct_info.textual_flags & .UNION_IS_TAGGED) return false;
-    if toml_table.count == 0 && array_find(struct_info.notes, "serialize:default") return true, true; // Since union behave like a value it can itself be optional: `union @serialize:default kind:Type {}`
-    if toml_table.count != 1  return_with_error("Tagged union %.% should have exactly one key-value pair", parent_name, struct_info.name); // No superfluous values allowed here
-    if !toml_table[0].key return_with_error("Tagged union %.% requires a non-empty key, name the member or use a modified Type_Info", parent_name, struct_info.name);
-
-    // Determine the active member
-    found := false;
-    active_member_idx :s64;
-    for array_view(struct_info.members, 1) if it.name == toml_table[0].key {
-        active_member_idx = it_index + 1;
-        found = true;
-        break;
-    }
-    if !found then return_with_error("Key % not found in tagged union %", toml_table[0].key, struct_info.name);
-    active_member := *struct_info.members[active_member_idx]; // We set the members's value at the end so that the tag is set before we recurse into the value
-
-    // Find the corresponding tag value
-    tag_member := *struct_info.members[0];
-    intlike_uniontag_from_member_index :: (struct_info: *Type_Info_Struct, active_member_idx: s64, int_info: *Type_Info_Integer) -> ok:=false, tag_value:s64=-1 {
-        for struct_info.tagged_union_bindings if it.member_index == active_member_idx {
-            ok, tag_value := get_integer_value(*it.constant_value, int_info); // Works for negative values as well
-            return ok, tag_value;
-        }
-        return_with_error("Tagged Union active index % does not have a binding in union %", active_member_idx, struct_info.name);
-    }
-
-    if tag_member.type.type == {
-    case .ENUM;
-        tag_info :*Type_Info_Enum= xx tag_member.type;
-        ok, tag_value := intlike_uniontag_from_member_index(struct_info, active_member_idx, xx tag_info.internal_type); if !ok return_with_error("Tagged Union tag constant value % cannot be represented in s64 for %.%", tag_value, parent_name, struct_info.name);
-        Reflection.set_enum_value(slot + tag_member.offset_in_bytes, tag_info, tag_value);
-    case .INTEGER;
-        ok, tag_value := intlike_uniontag_from_member_index(struct_info, active_member_idx, xx tag_member.type); if !ok return_with_error("Tagged Union tag constant value % cannot be represented in s64 for %.%", tag_value, parent_name, struct_info.name);
-        valid, low, high := range_check_and_store(tag_value, xx tag_member.type, slot + tag_member.offset_in_bytes);
-        if !valid { return_with_error("Tag for %.% is out of range. Given % expected min % max %", toml_table[0].key, parent_name, tag_value, low, high); }
-    case .TYPE;
-        found := false;
-        for struct_info.tagged_union_bindings if it.member_index == active_member_idx {
-            found = true;
-            tag_value := cast(*Type_Info, it.constant_value);
-            cast(**Type_Info, slot + tag_member.offset_in_bytes).* = tag_value;
-            break;
-        }
-        if !found return_with_error("Tagged Union tag value for member % no binding found in union %", toml_table[0].key, struct_info.name);
-    case; return_with_error("Tagged Union tag type % not supported", tag_member.type.type);
-    }
-
-    // Deserialize the active member's value
-    ok := context.toml.custom_value_to_type(toml_table[0].value, Any.{active_member.type, slot + active_member.offset_in_bytes}, toml_table[0].key, parent_name);
-    return true, ok;
-}
-
+#scope_export
 expect :: inline (given: Value.Kind, expected: Value.Kind, struct_name: string, member_name: string) #expand {
     if given != expected { log_error("Wrong type for %.%, expected %, got % ", struct_name, member_name, expected, given); return,invoker; }
 }
@@ -276,7 +226,7 @@ auto_release_temp_maybe :: (loc := #caller_location, caller_scope := #scope_call
     __mark := get_temporary_storage_mark();
     defer,scope(caller_scope) if !is_temp set_temporary_storage_mark(__mark, loc);
 
-    // Toml specific
+    // Drop references to temporary storage before rewinding it, even on an early return.
     defer,scope(caller_scope) context.toml.type_info_cache = .{};
     defer,scope(caller_scope) context.toml.index_maps = [..]Table(string, s64).{};
 }
